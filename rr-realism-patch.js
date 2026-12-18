@@ -110,4 +110,4 @@ if (!server.includes('SWEEPLAB_REALISTIC_3R')) {
   fs.writeFileSync('server.js', server);
 }
 
-require('./mt5-bridge-patch.js');
+require('./server.js');
