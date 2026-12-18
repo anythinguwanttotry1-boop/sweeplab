@@ -359,16 +359,40 @@ function refreshMeta() {
   const pairs = {};
   for (const pair of Object.keys(PAIRS)) {
     const current = { ...(state.pairs?.[pair] || {}) };
+
+    // Remove persisted state from retired OANDA/MT5 providers so an old
+    // provider error can never be shown as the current market-data status.
+    const retiredProviderState =
+      /OANDA|MT5/i.test(String(current.apiError || '')) ||
+      /OANDA|MT5/i.test(String(current.reason || '')) ||
+      /OANDA|MT5/i.test(String(current.priceSource || '')) ||
+      /OANDA|MT5/i.test(String(current.entrySource || ''));
+    if (retiredProviderState) {
+      for (const k of ['apiError','price','bid','ask','spread','entry','sl','tp','rr','bias','model',
+        'asiaHigh','asiaLow','checks','signalSignature','signalExpiresAt','entrySource','mt5UpdatedAt']) {
+        delete current[k];
+      }
+      current.decision = 'WAIT';
+      current.progress = 0;
+      current.heldSignal = false;
+      current.priceSource = 'TWELVE DATA';
+      current.reason = pairActive(pair)
+        ? 'Waiting for fresh Twelve Data market data'
+        : 'Outside setup window — monitoring resumes automatically';
+    }
+
     if (Number(current.signalExpiresAt || 0) > 0 && Number(current.signalExpiresAt) <= Date.now()) {
       delete current.entry; delete current.sl; delete current.tp; delete current.rr;
       delete current.signalSignature; delete current.signalExpiresAt;
       current.heldSignal = false;
       if (current.decision === 'ENTER') current.decision = 'WAIT';
-      if (!pairActive(pair)) current.reason = 'Outside setup window';
+      if (!pairActive(pair)) current.reason = 'Outside setup window — monitoring resumes automatically';
     }
     pairs[pair] = enrichPairMeta(pair, current);
   }
   state.pairs = pairs;
+  delete state.oanda;
+  delete state.mt5Bridge;
   state.configured = !!apiKey;
   state.marketDataSource = 'TWELVE DATA';
   state.dataFreshnessMaxMs = DATA_MAX_AGE_MS;
