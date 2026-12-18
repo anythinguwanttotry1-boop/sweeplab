@@ -130,8 +130,8 @@ function getTradeStats() {
 
   server = replaceOnce(
     server,
-    "    const data = await fetchPair(pair);\n    const result = analyze(pair, data);",
-    "    const data = await fetchPair(pair);\n    evaluateTrades(pair, data);\n    const result = analyze(pair, data);",
+    "    const data = await fetchPair(pair);",
+    "    const data = await fetchPair(pair);\n    evaluateTrades(pair, data);",
     'evaluate open trades'
   );
 
