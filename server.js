@@ -17,9 +17,10 @@ const PAIRS = {
 
 const ASIA_START = '04:00';
 const ASIA_END = '08:00';
-const PAIR_REFRESH_MS = 120000;
+const PAIR_REFRESH_MS = 90000; // strict Twelve Data refresh
 const SCHEDULER_MS = 15000;
-const SAFE_DAILY_REQUEST_CAP = 450;
+const SAFE_DAILY_REQUEST_CAP = 700;
+const DATA_MAX_AGE_MS = 210000; // reject candles older than 3.5 minutes
 
 function loadRuntime() {
   try {
@@ -118,6 +119,20 @@ function omanDateString(date = new Date()) {
 }
 function formatOmanTime(date) {
   return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Muscat', hour: '2-digit', minute: '2-digit', hour12: false }).format(date);
+}
+function omanCandleEpochMs(dt) {
+  if (typeof dt !== 'string' || dt.length < 16) return NaN;
+  return new Date(dt.replace(' ', 'T') + '+04:00').getTime();
+}
+function assertFreshCandles(candles) {
+  if (!Array.isArray(candles) || candles.length < 300) throw new Error('Insufficient Twelve Data candles');
+  const latest = candles[candles.length - 1];
+  const latestMs = omanCandleEpochMs(latest?.dt);
+  const ageMs = Date.now() - latestMs;
+  if (!Number.isFinite(latestMs) || ageMs < -60000 || ageMs > DATA_MAX_AGE_MS) {
+    throw new Error('Twelve Data candle is stale — signal blocked');
+  }
+  return { latest, latestMs, ageMs };
 }
 function omanWindowFor(pair, base = new Date()) {
   for (let dayOffset = 0; dayOffset < 8; dayOffset++) {
@@ -280,7 +295,12 @@ async function fetchPair(pair) {
     throw new Error(j.message || `Twelve Data HTTP ${r.status}`);
   }
   persist();
-  return j.values.map(v => ({ dt: v.datetime, o: +v.open, h: +v.high, l: +v.low, c: +v.close })).sort((a, b) => a.dt.localeCompare(b.dt));
+  const candles = j.values
+    .map(v => ({ dt: v.datetime, o: +v.open, h: +v.high, l: +v.low, c: +v.close }))
+    .filter(c => c.dt && [c.o, c.h, c.l, c.c].every(Number.isFinite))
+    .sort((a, b) => a.dt.localeCompare(b.dt));
+  assertFreshCandles(candles);
+  return candles;
 }
 
 async function usdPerQuoteCurrency(currency) {
@@ -337,9 +357,21 @@ function enrichPairMeta(pair, current) {
 function refreshMeta() {
   resetBudgetIfNeeded();
   const pairs = {};
-  for (const pair of Object.keys(PAIRS)) pairs[pair] = enrichPairMeta(pair, state.pairs?.[pair]);
+  for (const pair of Object.keys(PAIRS)) {
+    const current = { ...(state.pairs?.[pair] || {}) };
+    if (Number(current.signalExpiresAt || 0) > 0 && Number(current.signalExpiresAt) <= Date.now()) {
+      delete current.entry; delete current.sl; delete current.tp; delete current.rr;
+      delete current.signalSignature; delete current.signalExpiresAt;
+      current.heldSignal = false;
+      if (current.decision === 'ENTER') current.decision = 'WAIT';
+      if (!pairActive(pair)) current.reason = 'Outside setup window';
+    }
+    pairs[pair] = enrichPairMeta(pair, current);
+  }
   state.pairs = pairs;
   state.configured = !!apiKey;
+  state.marketDataSource = 'TWELVE DATA';
+  state.dataFreshnessMaxMs = DATA_MAX_AGE_MS;
   state.apiBudget = {
     requestsToday: budget.requests || 0,
     safeCap: SAFE_DAILY_REQUEST_CAP,
@@ -359,7 +391,12 @@ function refreshMeta() {
 async function updatePair(pair) {
   try {
     const data = await fetchPair(pair);
+    const fresh = assertFreshCandles(data);
     const result = analyze(pair, data);
+    result.priceSource = 'TWELVE DATA';
+    result.dataTimestamp = fresh.latest?.dt || null;
+    result.dataAgeMs = fresh.ageMs;
+    if (result.decision === 'ENTER') result.entrySource = 'TWELVE DATA 1M';
     state.pairs[pair] = enrichPairMeta(pair, result);
     const signature = [result.decision, result.bias, result.model, result.asiaHigh, result.asiaLow].join('|');
     if (result.decision === 'ENTER' && lastNotified[pair] !== signature) {
@@ -368,7 +405,7 @@ async function updatePair(pair) {
     }
   } catch (e) {
     const message = String(e.message || e);
-    state.pairs[pair] = enrichPairMeta(pair, { pair, decision: 'WAIT', progress: 0, apiError: message, reason: 'Market-data error' });
+    state.pairs[pair] = enrichPairMeta(pair, { pair, decision: 'WAIT', progress: 0, apiError: message, priceSource: 'TWELVE DATA', reason: 'Fresh market data unavailable — no signal' });
   }
   lastFetchAt[pair] = Date.now();
   state.lastScan = Date.now();
@@ -446,8 +483,10 @@ const server = http.createServer(async (req, res) => {
       const stopPips = Math.abs(entry - sl) / spec.pip;
       const pipValueUsd = (spec.pip * 100000) * usdPerQuote;
       const riskPerLot = stopPips * pipValueUsd;
-      const riskLots = floorLot(140 / riskPerLot);
-      const marginPerLot = (100000 * entry * usdPerQuote) / 100;
+      const commissionPerLotRoundTripUsd = 10;
+      const allInRiskPerLot = riskPerLot + commissionPerLotRoundTripUsd;
+      const riskLots = floorLot(140 / allInRiskPerLot);
+      const marginPerLot = (100000 * entry * usdPerQuote) / 30;
       const limit = balance * 0.60;
       let marginLots = floorLot(Math.max(0, (limit - usedMargin) / marginPerLot));
       while (marginLots > 0 && usedMargin + marginLots * marginPerLot >= limit - 1e-8) {
@@ -456,11 +495,12 @@ const server = http.createServer(async (req, res) => {
       const lots = Math.min(riskLots, marginLots);
       return sendJson(res, 200, {
         pair, entry, sl, stopPips, pipValueUsd, riskPerLot,
+        commissionPerLotRoundTripUsd, allInRiskPerLot,
         maxRiskUsd: 140, riskLots, marginPerLot, marginLots, lots,
-        estimatedLossUsd: lots * riskPerLot,
+        estimatedLossUsd: lots * allInRiskPerLot,
         marginUsedAfter: usedMargin + lots * marginPerLot,
         marginUtilizationPct: ((usedMargin + lots * marginPerLot) / balance) * 100,
-        leverage: '1:100', fxQuote: spec.quote, fxRate: usdPerQuote
+        leverage: '1:30', fxQuote: spec.quote, fxRate: usdPerQuote
       });
     }
     if (req.method === 'POST' && u.pathname === '/api/scan') {
